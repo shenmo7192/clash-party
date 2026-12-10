@@ -1,0 +1,142 @@
+name: Build DEB
+
+# 只构建 Linux 的 deb（amd64 / arm64），产物只有两个安装包，方便发布到软件源。
+# 版本号由输入指定（Debian 形式，如 2.0.5-1）：
+#   - 上游版本号取自 package.json（2.0.5），修订号 1 通过 electron-builder 的
+#     buildNumber（即 fpm 的 --iteration）写入 deb 的 Version 字段。
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'DEB 版本号（带 Debian 修订号，如 2.0.5-1）'
+        required: true
+        default: '2.0.5-1'
+        type: string
+      release_tag:
+        description: '同时发布到 Release 的 tag（如 v2.0.5-1）；留空则只上传 artifact'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: deb-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: DEB (${{ matrix.deb_arch }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            deb_arch: amd64
+          - arch: arm64
+            deb_arch: arm64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: 'pnpm'
+      - name: Install dependencies
+        env:
+          npm_config_arch: ${{ matrix.arch }}
+          npm_config_target_arch: ${{ matrix.arch }}
+        run: pnpm install
+      - name: Prepare resources
+        env:
+          npm_config_arch: ${{ matrix.arch }}
+          npm_config_target_arch: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          # 安装路径和 postinst 都依赖小写的 productName（/opt/clash-party）
+          sed -i 's/productName: Clash Party/productName: clash-party/' electron-builder.yml
+          pnpm prepare --${{ matrix.arch }}
+      - name: Build deb
+        env:
+          VERSION: ${{ inputs.version }}
+          ARCH: ${{ matrix.arch }}
+          DEB_ARCH: ${{ matrix.deb_arch }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$VERSION" != *-* ]]; then
+            echo "::error::version 必须包含 Debian 修订号，如 2.0.5-1（当前: $VERSION）"
+            exit 1
+          fi
+
+          upstream="${VERSION%-*}"
+          iteration="${VERSION##*-}"
+          pkg_version=$(node -p "require('./package.json').version")
+          if [ "$pkg_version" != "$upstream" ]; then
+            echo "::error::package.json 版本为 $pkg_version，与 $VERSION 的上游版本 $upstream 不一致"
+            exit 1
+          fi
+
+          pnpm exec electron-vite build
+          pnpm exec electron-builder --linux deb --$ARCH --publish never \
+            --config.buildNumber="$iteration"
+
+          deb=$(ls dist/*.deb)
+          built_version=$(dpkg-deb -f "$deb" Version)
+          if [ "$built_version" != "$VERSION" ]; then
+            # 兜底：electron-builder 的 buildNumber 未生效时直接改写 control 再打包
+            echo "::warning::生成的 deb 版本为 $built_version，改写为 $VERSION"
+            workdir=$(mktemp -d)
+            dpkg-deb -R "$deb" "$workdir/pkg"
+            sed -i "s/^Version: .*/Version: $VERSION/" "$workdir/pkg/DEBIAN/control"
+            dpkg-deb --root-owner-group -b "$workdir/pkg" "$workdir/repacked.deb"
+            rm -rf "$workdir/pkg"
+            mv -f "$workdir/repacked.deb" "$deb"
+            rm -rf "$workdir"
+          fi
+
+          final="dist/clash-party-linux-${VERSION}-${DEB_ARCH}.deb"
+          mv -f "$deb" "$final"
+          dpkg-deb -f "$final" Package Version Architecture Depends
+          cd dist
+          sha256sum "clash-party-linux-${VERSION}-${DEB_ARCH}.deb" \
+            > "clash-party-linux-${VERSION}-${DEB_ARCH}.deb.sha256"
+          ls -lh clash-party-linux-*.deb
+      - name: Upload deb artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: clash-party-deb-${{ matrix.deb_arch }}
+          path: |
+            dist/clash-party-linux-*.deb
+            dist/clash-party-linux-*.deb.sha256
+          if-no-files-found: error
+
+  release:
+    name: Publish Release
+    needs: build
+    if: inputs.release_tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download debs
+        uses: actions/download-artifact@v6
+        with:
+          path: debs
+          merge-multiple: true
+      - name: Publish
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag }}
+          name: Clash Party ${{ inputs.version }} (Linux DEB)
+          body: |
+            Linux 安装包，版本 ${{ inputs.version }}，仅包含 amd64 / arm64 两个 deb。
+            上游版本：${{ github.sha }}
+          files: |
+            debs/*.deb
+            debs/*.deb.sha256
+          token: ${{ secrets.GITHUB_TOKEN }}
